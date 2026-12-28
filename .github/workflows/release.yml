@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev pkg-config libfuse2* file desktop-file-utils librsvg2-common
+          sudo apt-get install -y libgtk-4-dev libgtksourceview-5-dev libx11-dev pkg-config libfuse2* file desktop-file-utils librsvg2-common
       - run: cargo install cargo-deb cargo-generate-rpm --locked
       - run: cargo build --release --locked
       - run: cargo deb --no-build --no-strip -o mditor_amd64.deb

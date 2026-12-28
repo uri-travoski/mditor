@@ -15,6 +15,6 @@ Download the `.deb`, `.rpm`, `.flatpak` or `.AppImage` from the latest GitHub Re
 ## Build
 
 ```
-sudo apt install libgtk-4-dev libgtksourceview-5-dev pkg-config
+sudo apt install libgtk-4-dev libgtksourceview-5-dev libx11-dev pkg-config
 cargo build --release
 ```

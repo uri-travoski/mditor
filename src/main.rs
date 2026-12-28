@@ -1,4 +1,5 @@
 mod obs;
+mod placement;
 mod render;
 mod settings;
 mod search;
@@ -59,15 +60,34 @@ struct Doc {
     resize_timer: RefCell<Option<glib::SourceId>>,
 }
 
-fn centered(sw: &gtk::ScrolledWindow, view: &impl IsA<gtk::TextView>) {
-    let view = view.as_ref().clone();
+fn centered(sw: &gtk::ScrolledWindow, view: &impl IsA<gtk::TextView>, placeholder: Option<&gtk::Label>) {
+    let view = view.as_ref().downgrade();
+    let placeholder = placeholder.map(ObjectExt::downgrade);
+    let resize_pending = Rc::new(Cell::new(false));
     sw.add_css_class("mditor");
-    sw.hadjustment().connect_notify_local(Some("page-size"), move |a, _| {
-        let m = ((a.page_size() as i32 - MAX_WIDTH) / 2).max(24);
-        if view.left_margin() != m {
-            view.set_left_margin(m);
-            view.set_right_margin(m);
+    sw.hadjustment().connect_notify_local(Some("page-size"), move |adjustment, _| {
+        if resize_pending.replace(true) {
+            return;
         }
+        let (view, placeholder, adjustment, resize_pending) = (
+            view.clone(),
+            placeholder.clone(),
+            adjustment.downgrade(),
+            resize_pending.clone(),
+        );
+        // Changing text margins during GTK's scroll layout invalidates its onscreen lines.
+        glib::idle_add_local_once(move || {
+            resize_pending.set(false);
+            let (Some(view), Some(adjustment)) = (view.upgrade(), adjustment.upgrade()) else { return };
+            let margin = ((adjustment.page_size() as i32 - MAX_WIDTH) / 2).max(24);
+            if view.left_margin() != margin {
+                view.set_left_margin(margin);
+                view.set_right_margin(margin);
+                if let Some(label) = placeholder.and_then(|label| label.upgrade()) {
+                    label.set_margin_start(margin);
+                }
+            }
+        });
     });
 }
 
@@ -163,11 +183,10 @@ impl Window {
 
         let win = gtk::ApplicationWindow::builder()
             .application(app)
-            .default_width(900)
-            .default_height(700)
             .child(&content)
             .build();
         win.set_titlebar(Some(&header));
+        placement::apply(&win);
 
         let w = Rc::new(Window {
             win,
@@ -586,7 +605,6 @@ impl Doc {
         edit.set_left_margin(24);
         edit.set_right_margin(24);
         let edit_sw = gtk::ScrolledWindow::builder().child(&edit).build();
-        centered(&edit_sw, &edit);
 
         let placeholder = gtk::Label::new(Some("Start writing, or drop a .md file here"));
         placeholder.add_css_class("empty-document");
@@ -595,10 +613,7 @@ impl Doc {
         placeholder.set_valign(gtk::Align::Start);
         placeholder.set_margin_top(67);
         placeholder.set_margin_start(24);
-        edit_sw.hadjustment().connect_notify_local(Some("page-size"), {
-            let placeholder = placeholder.clone();
-            move |adj, _| placeholder.set_margin_start(((adj.page_size() as i32 - MAX_WIDTH) / 2).max(24))
-        });
+        centered(&edit_sw, &edit, Some(&placeholder));
         let editor = gtk::Overlay::builder().child(&edit_sw).build();
         editor.add_overlay(&placeholder);
 
@@ -614,7 +629,7 @@ impl Doc {
             .right_margin(24)
             .build();
         let preview_sw = gtk::ScrolledWindow::builder().child(&preview).build();
-        centered(&preview_sw, &preview);
+        centered(&preview_sw, &preview, None);
         let tags = render::Tags::new(&preview.buffer());
 
         let page = gtk::Stack::new();
