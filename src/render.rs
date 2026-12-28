@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-const MAX_CONTENT_WIDTH: i32 = 950;
+use crate::MAX_WIDTH as MAX_CONTENT_WIDTH;
 const OBJ: &str = "\u{FFFC}";
 
 pub type LinkCb = Rc<dyn Fn(&str)>;
@@ -1528,7 +1528,7 @@ fn table_widget(t: &TableData, cb: &LinkCb) -> gtk::Widget {
 
 /// Keep an anchored widget as wide as the text column (max width, minus margins).
 fn fit_width(view: &gtk::TextView, w: &gtk::Widget) {
-    let avail = (view.width() - view.margin_start() - view.margin_end()).min(MAX_CONTENT_WIDTH);
+    let avail = (view.width() - view.left_margin() - view.right_margin()).min(MAX_CONTENT_WIDTH);
     let avail = if avail > 50 {
         avail
     } else if let Some(sw) = view.parent().and_then(|p| p.downcast::<gtk::ScrolledWindow>().ok()) {

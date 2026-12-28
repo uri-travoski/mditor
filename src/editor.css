@@ -1,0 +1,41 @@
+headerbar.document-header {
+    min-height: 44px;
+    padding: 0 8px;
+    background-image: none;
+    background-color: @theme_bg_color;
+    box-shadow: none;
+    border-bottom: 1px solid alpha(currentColor, 0.12);
+}
+.document-header button, .document-header menubutton > button {
+    min-height: 28px;
+    padding-top: 0;
+    padding-bottom: 0;
+}
+.document-title { font-weight: 600; }
+.document-header .mode-switch {
+    background: alpha(currentColor, 0.045);
+    border-radius: 7px;
+}
+.mode-switch button { font-size: 0.92em; }
+.mode-switch button:checked {
+    background: alpha(currentColor, 0.10);
+    border-color: transparent;
+    box-shadow: none;
+}
+.document-header .flat, .document-status { transition: opacity 180ms ease; }
+.document-header.typing:not(:hover) .flat:not(:focus-visible) { opacity: 0.58; }
+.document-status { opacity: 0.7; font-size: 0.82em; padding: 5px 14px; }
+.document-status.typing { opacity: 0.45; }
+.empty-document { opacity: 0.52; }
+.heading-outline { padding: 8px; border-left: 1px solid alpha(currentColor, 0.12); }
+.outline-title { font-weight: 600; padding-left: 6px; }
+.document-search { padding: 6px 10px; background: @theme_bg_color; }
+scrolledwindow.mditor { background-color: @theme_base_color; }
+textview.document-preview, textview.document-preview text {
+    background-color: mix(@theme_base_color, @theme_fg_color, 0.022);
+    color: mix(@theme_text_color, @theme_base_color, 0.06);
+}
+.mdtable { border-top: 1px solid alpha(currentColor, 0.22); border-left: 1px solid alpha(currentColor, 0.22); }
+.mdcell { padding: 6px 12px; border-right: 1px solid alpha(currentColor, 0.22); border-bottom: 1px solid alpha(currentColor, 0.22); }
+.mdhead { background-color: alpha(currentColor, 0.06); }
+.mdmedia { border: 1px solid alpha(currentColor, 0.22); border-radius: 8px; padding: 10px; background-color: alpha(currentColor, 0.04); }

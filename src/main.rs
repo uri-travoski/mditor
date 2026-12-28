@@ -1,6 +1,7 @@
 mod obs;
 mod render;
 mod settings;
+mod search;
 mod update;
 
 use gtk::prelude::*;
@@ -11,7 +12,7 @@ use std::rc::{Rc, Weak};
 use sv::prelude::*;
 
 const APP_ID: &str = "dev.mditor.Mditor";
-const MAX_WIDTH: i32 = 950;
+const MAX_WIDTH: i32 = 700;
 
 const FONT_MIN: i32 = -3;
 const FONT_MAX: i32 = 12;
@@ -29,6 +30,11 @@ struct Window {
     notebook: gtk::Notebook,
     view_btn: gtk::ToggleButton,
     edit_btn: gtk::ToggleButton,
+    title: gtk::Button,
+    filename: gtk::Label,
+    outline: gtk::ScrolledWindow,
+    headings: gtk::Box,
+    search: search::Search,
     docs: RefCell<Vec<Rc<Doc>>>,
     syncing: Cell<bool>,
 }
@@ -36,6 +42,7 @@ struct Window {
 struct Doc {
     win: Weak<Window>,
     page: gtk::Stack,
+    layout: gtk::Box,
     buffer: sv::Buffer,
     edit: sv::View,
     preview: gtk::TextView,
@@ -45,6 +52,9 @@ struct Doc {
     rendered: RefCell<render::Rendered>,
     link_cb: RefCell<Option<render::LinkCb>>,
     label: gtk::Label,
+    placeholder: gtk::Label,
+    status: gtk::Label,
+    activity: RefCell<Option<glib::SourceId>>,
     last_render_width: Cell<i32>,
     resize_timer: RefCell<Option<glib::SourceId>>,
 }
@@ -54,9 +64,9 @@ fn centered(sw: &gtk::ScrolledWindow, view: &impl IsA<gtk::TextView>) {
     sw.add_css_class("mditor");
     sw.hadjustment().connect_notify_local(Some("page-size"), move |a, _| {
         let m = ((a.page_size() as i32 - MAX_WIDTH) / 2).max(24);
-        if view.margin_start() != m {
-            view.set_margin_start(m);
-            view.set_margin_end(m);
+        if view.left_margin() != m {
+            view.set_left_margin(m);
+            view.set_right_margin(m);
         }
     });
 }
@@ -71,24 +81,42 @@ impl Window {
         let edit_btn = gtk::ToggleButton::with_label("Edit");
         edit_btn.set_group(Some(&view_btn));
         let toggles = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        toggles.add_css_class("linked");
+        toggles.add_css_class("mode-switch");
+        for button in [&view_btn, &edit_btn] {
+            button.add_css_class("flat");
+            button.set_tooltip_text(Some("Switch View/Edit (Ctrl+E)"));
+        }
         toggles.append(&view_btn);
         toggles.append(&edit_btn);
 
         let open_btn = gtk::Button::from_icon_name("document-open-symbolic");
         open_btn.set_action_name(Some("win.open"));
         open_btn.set_tooltip_text(Some("Open (Ctrl+O)"));
-        let save_btn = gtk::Button::from_icon_name("document-save-symbolic");
-        save_btn.set_action_name(Some("win.save"));
-        save_btn.set_tooltip_text(Some("Save (Ctrl+S)"));
-        let new_btn = gtk::Button::from_icon_name("tab-new-symbolic");
-        new_btn.set_action_name(Some("win.new-tab"));
-        new_btn.set_tooltip_text(Some("New tab (Ctrl+T)"));
-        let app_icon = gtk::Image::from_icon_name(APP_ID);
-        app_icon.set_pixel_size(24);
-        app_icon.set_margin_end(4);
+        let new_btn = gtk::Button::from_icon_name("list-add-symbolic");
+        new_btn.set_action_name(Some("app.new-window"));
+        new_btn.set_tooltip_text(Some("New document (Ctrl+N)"));
+
+        let filename = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(30)
+            .build();
+        let title = gtk::Button::builder().child(&filename).action_name("win.rename").build();
+        title.add_css_class("flat");
+        title.add_css_class("document-title");
 
         let menu = gio::Menu::new();
+        let document = gio::Menu::new();
+        document.append(Some("Find…"), Some("win.find"));
+        document.append(Some("Find and Replace…"), Some("win.replace"));
+        document.append(Some("Heading Outline"), Some("win.outline"));
+        document.append(Some("Save As…"), Some("win.save-as"));
+        document.append(Some("Export Plain Text…"), Some("win.export"));
+        menu.append_section(None, &document);
+        let theme = gio::Menu::new();
+        for (label, value) in [("System", "system"), ("Light", "light"), ("Dark", "dark")] {
+            theme.append(Some(label), Some(&format!("app.theme::{value}")));
+        }
+        menu.append_submenu(Some("Theme"), &theme);
         let zoom = gio::Menu::new();
         zoom.append(Some("Increase Font Size"), Some("app.zoom-in"));
         zoom.append(Some("Decrease Font Size"), Some("app.zoom-out"));
@@ -97,29 +125,41 @@ impl Window {
         menu.append_section(None, &zoom);
         menu.append(Some("Check for Updates…"), Some("app.check-updates"));
         menu.append(Some("Check for Updates on Startup"), Some("app.auto-update"));
+        menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
         menu.append(Some("About mditor"), Some("app.about"));
         let menu_btn = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build();
 
-        // A plain toolbar inside the window (no custom titlebar) so the system
-        // draws the title bar and its minimize/maximize/close buttons.
-        let start = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        for w in [app_icon.upcast_ref::<gtk::Widget>(), open_btn.upcast_ref(), save_btn.upcast_ref(), new_btn.upcast_ref()] {
-            start.append(w);
+        for button in [&new_btn, &open_btn] {
+            button.add_css_class("flat");
         }
-        let bar = gtk::CenterBox::new();
-        bar.add_css_class("toolbar");
-        bar.set_start_widget(Some(&start));
-        bar.set_center_widget(Some(&toggles));
-        bar.set_end_widget(Some(&menu_btn));
-        bar.set_margin_start(6);
-        bar.set_margin_end(6);
-        bar.set_margin_top(6);
-        bar.set_margin_bottom(6);
+        menu_btn.add_css_class("flat");
+        menu_btn.set_tooltip_text(Some("Document and app options"));
+        let header = gtk::HeaderBar::new();
+        header.add_css_class("document-header");
+        header.set_title_widget(Some(&title));
+        header.pack_start(&new_btn);
+        header.pack_start(&open_btn);
+        header.pack_end(&menu_btn);
+        header.pack_end(&toggles);
 
+        let search = search::Search::new();
+        let headings = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        headings.add_css_class("heading-outline");
+        let outline = gtk::ScrolledWindow::builder()
+            .visible(false)
+            .hexpand(false)
+            .width_request(215)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&headings)
+            .build();
+        notebook.set_hexpand(true);
         notebook.set_vexpand(true);
+        let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        body.append(&notebook);
+        body.append(&outline);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&bar);
-        content.append(&notebook);
+        content.append(&search.panel);
+        content.append(&body);
 
         let win = gtk::ApplicationWindow::builder()
             .application(app)
@@ -127,12 +167,18 @@ impl Window {
             .default_height(700)
             .child(&content)
             .build();
+        win.set_titlebar(Some(&header));
 
         let w = Rc::new(Window {
             win,
             notebook,
             view_btn,
             edit_btn,
+            title,
+            filename,
+            outline,
+            headings,
+            search,
             docs: RefCell::new(vec![]),
             syncing: Cell::new(false),
         });
@@ -168,6 +214,36 @@ impl Window {
                 d.save_as(None)
             }
         });
+        add("rename", |w| {
+            if let Some(d) = w.cur() {
+                d.rename(&w.title);
+            }
+        });
+        add("find", |w| w.search.open(w, false));
+        add("replace", |w| w.search.open(w, true));
+        add("outline", |w| w.toggle_outline());
+        add("export", |w| {
+            if let Some(d) = w.cur() {
+                d.export_text();
+            }
+        });
+        add("shortcuts", |w| {
+            gtk::AlertDialog::builder()
+                .message("Keyboard Shortcuts")
+                .detail("Ctrl+N   New document
+Ctrl+T   New tab
+Ctrl+O   Open
+Ctrl+S   Save
+Ctrl+Shift+S   Save as
+Ctrl+E   Switch View/Edit
+Ctrl+F   Find
+Ctrl+H   Find and replace
+Ctrl+Shift+O   Heading outline
+Ctrl+W   Close tab")
+                .build()
+                .show(Some(&w.win));
+        });
+        self.search.wire(self);
         add("open", |w| w.open_dialog());
         add("new-tab", |w| {
             w.add_doc(None);
@@ -196,9 +272,11 @@ impl Window {
             let weak = weak.clone();
             move |_, page, _| {
                 let Some(w) = weak.upgrade() else { return };
-                let doc = w.docs.borrow().iter().find(|d| d.page.upcast_ref::<gtk::Widget>() == page).cloned();
+                let doc = w.docs.borrow().iter().find(|d| d.layout.upcast_ref::<gtk::Widget>() == page).cloned();
                 if let Some(d) = doc {
                     w.sync(&d);
+                    w.rebuild_outline(&d);
+                    w.search.clear_feedback();
                 }
             }
         });
@@ -261,7 +339,7 @@ impl Window {
 
     fn cur(&self) -> Option<Rc<Doc>> {
         let page = self.notebook.nth_page(self.notebook.current_page())?;
-        self.docs.borrow().iter().find(|d| d.page.upcast_ref::<gtk::Widget>() == &page).cloned()
+        self.docs.borrow().iter().find(|d| d.layout.upcast_ref::<gtk::Widget>() == &page).cloned()
     }
 
     /// Reflect `doc`'s mode and name in the header.
@@ -273,7 +351,99 @@ impl Window {
         self.syncing.set(false);
         let m = if doc.buffer.is_modified() { "• " } else { "" };
         let n = doc.display_name();
-        self.win.set_title(Some(&format!("{m}{n} — mditor")));
+        self.filename.set_text(&format!("{m}{n}"));
+        self.title.set_tooltip_text(Some(if doc.file.borrow().is_some() {
+            "Rename document"
+        } else {
+            "Save document (Ctrl+S)"
+        }));
+        self.win.set_title(Some(&n));
+    }
+
+    fn toggle_outline(self: &Rc<Self>) {
+        self.outline.set_visible(!self.outline.is_visible());
+        if let Some(doc) = self.cur() {
+            self.rebuild_outline(&doc);
+        }
+    }
+
+    fn rebuild_outline(&self, doc: &Rc<Doc>) {
+        if !self.outline.is_visible() {
+            return;
+        }
+        while let Some(child) = self.headings.first_child() {
+            self.headings.remove(&child);
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let title = gtk::Label::new(Some("Heading Outline"));
+        title.set_hexpand(true);
+        title.set_xalign(0.0);
+        title.add_css_class("outline-title");
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("flat");
+        close.set_action_name(Some("win.outline"));
+        close.set_tooltip_text(Some("Close outline"));
+        row.append(&title);
+        row.append(&close);
+        self.headings.append(&row);
+
+        let source = doc.source_text();
+        let parser = pulldown_cmark::Parser::new(&source).into_offset_iter();
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let mut heading = None;
+        let mut has_headings = false;
+        let (mut source_offset, mut line) = (0, 0);
+        for (event, range) in parser {
+            match event {
+                Event::Start(Tag::Heading { level, .. }) => {
+                    line += source[source_offset..range.start].bytes().filter(|b| *b == b'\n').count();
+                    source_offset = range.start;
+                    heading = Some((level as i32, line, String::new()));
+                }
+                Event::Text(text) | Event::Code(text) => {
+                    if let Some((_, _, label)) = &mut heading {
+                        label.push_str(&text);
+                    }
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    let Some((level, line, label)) = heading.take() else { continue };
+                    has_headings = true;
+                    let text = gtk::Label::new(Some(if label.is_empty() { "Untitled heading" } else { &label }));
+                    text.set_xalign(0.0);
+                    text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    text.set_margin_start((level - 1) * 10);
+                    let button = gtk::Button::builder().child(&text).build();
+                    button.add_css_class("flat");
+                    button.set_tooltip_text(Some(&label));
+                    let doc = Rc::downgrade(doc);
+                    button.connect_clicked(move |_| {
+                        let Some(doc) = doc.upgrade() else { return };
+                        if doc.is_view() {
+                            Self::jump_preview(&doc, line);
+                        } else if let Some(iter) = doc.buffer.iter_at_line(line as i32) {
+                            doc.buffer.place_cursor(&iter);
+                            doc.edit.grab_focus();
+                            Doc::scroll_to_offset(doc.edit.upcast_ref(), iter.offset());
+                        }
+                    });
+                    self.headings.append(&button);
+                }
+                _ => {}
+            }
+        }
+        if !has_headings {
+            let empty = gtk::Label::new(Some("No headings"));
+            empty.add_css_class("dim-label");
+            self.headings.append(&empty);
+        }
+    }
+
+    fn jump_preview(doc: &Doc, line: usize) {
+        if doc.stale.get() {
+            doc.render_preview();
+        }
+        doc.preview.grab_focus();
+        Doc::scroll_to_offset(&doc.preview, doc.rendered.borrow().offset_for_line(line));
     }
 
     fn refresh(&self) {
@@ -286,7 +456,7 @@ impl Window {
         if let Some(f) = &file {
             let existing = self.docs.borrow().iter().find(|d| d.file.borrow().as_ref().is_some_and(|g| g.equal(f))).cloned();
             if let Some(d) = existing {
-                self.notebook.set_current_page(self.notebook.page_num(&d.page));
+                self.notebook.set_current_page(self.notebook.page_num(&d.layout));
                 return d;
             }
             if let Some(d) = self.cur().filter(|d| d.is_pristine()) {
@@ -310,8 +480,8 @@ impl Window {
             }
         });
         self.docs.borrow_mut().push(doc.clone());
-        let n = self.notebook.append_page(&doc.page, Some(&tab));
-        self.notebook.set_tab_reorderable(&doc.page, true);
+        let n = self.notebook.append_page(&doc.layout, Some(&tab));
+        self.notebook.set_tab_reorderable(&doc.layout, true);
         self.notebook.set_current_page(Some(n));
         self.notebook.set_show_tabs(self.docs.borrow().len() > 1);
         doc.apply_scheme(&self.win);
@@ -320,13 +490,14 @@ impl Window {
             None => {
                 doc.update_title();
                 doc.set_mode(false);
+                doc.edit.grab_focus();
             }
         }
         doc
     }
 
     fn ask_save(self: &Rc<Self>, doc: &Rc<Doc>, then: Rc<dyn Fn()>) {
-        self.notebook.set_current_page(self.notebook.page_num(&doc.page));
+        self.notebook.set_current_page(self.notebook.page_num(&doc.layout));
         let dlg = gtk::AlertDialog::builder()
             .message(format!("Save changes to “{}”?", doc.display_name()))
             .detail("Your changes will be lost if you don't save them.")
@@ -356,7 +527,7 @@ impl Window {
     }
 
     fn remove_doc(&self, doc: &Rc<Doc>) {
-        if let Some(n) = self.notebook.page_num(&doc.page) {
+        if let Some(n) = self.notebook.page_num(&doc.layout) {
             self.notebook.remove_page(Some(n));
         }
         self.docs.borrow_mut().retain(|d| !Rc::ptr_eq(d, doc));
@@ -408,29 +579,55 @@ impl Doc {
         edit.set_wrap_mode(gtk::WrapMode::WordChar);
         edit.set_monospace(true);
         edit.set_auto_indent(true);
-        edit.set_top_margin(16);
+        edit.set_top_margin(42);
+        edit.set_pixels_inside_wrap(6);
+        edit.set_pixels_below_lines(4);
         edit.set_bottom_margin(16);
-        edit.set_margin_start(24);
-        edit.set_margin_end(24);
+        edit.set_left_margin(24);
+        edit.set_right_margin(24);
         let edit_sw = gtk::ScrolledWindow::builder().child(&edit).build();
         centered(&edit_sw, &edit);
+
+        let placeholder = gtk::Label::new(Some("Start writing, or drop a .md file here"));
+        placeholder.add_css_class("empty-document");
+        placeholder.set_can_target(false);
+        placeholder.set_halign(gtk::Align::Start);
+        placeholder.set_valign(gtk::Align::Start);
+        placeholder.set_margin_top(67);
+        placeholder.set_margin_start(24);
+        edit_sw.hadjustment().connect_notify_local(Some("page-size"), {
+            let placeholder = placeholder.clone();
+            move |adj, _| placeholder.set_margin_start(((adj.page_size() as i32 - MAX_WIDTH) / 2).max(24))
+        });
+        let editor = gtk::Overlay::builder().child(&edit_sw).build();
+        editor.add_overlay(&placeholder);
 
         let preview = gtk::TextView::builder()
             .editable(false)
             .cursor_visible(false)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .top_margin(16)
+            .top_margin(42)
+            .pixels_inside_wrap(6)
+            .css_classes(["document-preview"])
             .bottom_margin(32)
-            .margin_start(24)
-            .margin_end(24)
+            .left_margin(24)
+            .right_margin(24)
             .build();
         let preview_sw = gtk::ScrolledWindow::builder().child(&preview).build();
         centered(&preview_sw, &preview);
         let tags = render::Tags::new(&preview.buffer());
 
         let page = gtk::Stack::new();
-        page.add_named(&edit_sw, Some("edit"));
+        page.add_named(&editor, Some("edit"));
         page.add_named(&preview_sw, Some("view"));
+
+        let status = gtk::Label::new(None);
+        status.add_css_class("document-status");
+        status.set_halign(gtk::Align::Start);
+        let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        page.set_vexpand(true);
+        layout.append(&page);
+        layout.append(&status);
 
         let label = gtk::Label::builder()
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -441,6 +638,7 @@ impl Doc {
         let d = Rc::new(Doc {
             win: Rc::downgrade(window),
             page,
+            layout,
             buffer,
             edit,
             preview,
@@ -450,6 +648,9 @@ impl Doc {
             rendered: RefCell::new(Default::default()),
             link_cb: RefCell::new(None),
             label,
+            placeholder,
+            status,
+            activity: RefCell::new(None),
             last_render_width: Cell::new(0),
             resize_timer: RefCell::new(None),
         });
@@ -501,6 +702,12 @@ impl Doc {
             move |_| {
                 if let Some(d) = weak.upgrade() {
                     d.stale.set(true);
+                    d.placeholder.set_visible(d.buffer.char_count() == 0);
+                    if d.edit.has_focus() {
+                        d.queue_activity();
+                    } else {
+                        d.update_status();
+                    }
                 }
             }
         });
@@ -635,9 +842,58 @@ impl Doc {
     fn update_title(&self) {
         let m = if self.buffer.is_modified() { "• " } else { "" };
         self.label.set_text(&format!("{m}{}", self.display_name()));
+        if self.activity.borrow().is_none() {
+            self.update_status();
+        }
         if let Some(w) = self.win.upgrade() {
             w.refresh();
         }
+    }
+
+    fn source_text(&self) -> glib::GString {
+        self.buffer.text(&self.buffer.start_iter(), &self.buffer.end_iter(), false)
+    }
+
+    fn update_status(&self) {
+        let words = self.source_text().split_whitespace().filter(|word| word.chars().any(char::is_alphanumeric)).count();
+        let unit = if words == 1 { "word" } else { "words" };
+        let mut status = format!("{words} {unit}");
+        if words > 0 {
+            status.push_str(&format!("  ·  {} min read", words.div_ceil(220)));
+        }
+        if self.buffer.is_modified() {
+            status.push_str("  ·  Unsaved");
+        } else if self.file.borrow().is_some() {
+            status.push_str("  ·  Saved");
+        }
+        self.status.set_text(&status);
+    }
+
+    fn queue_activity(self: &Rc<Self>) {
+        self.status.add_css_class("typing");
+        let header = self.win.upgrade().and_then(|w| w.win.titlebar());
+        if let Some(header) = &header {
+            header.add_css_class("typing");
+        }
+        if let Some(timer) = self.activity.borrow_mut().take() {
+            timer.remove();
+        }
+        let weak = Rc::downgrade(self);
+        *self.activity.borrow_mut() = Some(glib::timeout_add_local_once(
+            std::time::Duration::from_millis(650),
+            move || {
+                if let Some(header) = header {
+                    header.remove_css_class("typing");
+                }
+                let Some(doc) = weak.upgrade() else { return };
+                doc.activity.borrow_mut().take();
+                doc.status.remove_css_class("typing");
+                doc.update_status();
+                if let Some(w) = doc.win.upgrade().filter(|w| w.cur().is_some_and(|d| Rc::ptr_eq(&d, &doc))) {
+                    w.rebuild_outline(&doc);
+                }
+            },
+        ));
     }
 
     fn base_dir(&self) -> Option<PathBuf> {
@@ -730,12 +986,19 @@ impl Doc {
             let line = self.rendered.borrow().line_for_offset(top.offset());
             self.page.set_visible_child_name("edit");
             let it = self.buffer.iter_at_line(line as i32).unwrap_or_else(|| self.buffer.start_iter());
-            Self::scroll_to_offset(self.edit.upcast_ref(), it.offset());
-            self.buffer.place_cursor(&it);
+            let cursor = self.buffer.iter_at_offset(self.buffer.cursor_position());
+            let rect = self.edit.visible_rect();
+            let (previous_top, _) = self.edit.line_at_y(rect.y());
+            let (previous_bottom, _) = self.edit.line_at_y(rect.y() + rect.height());
+            if previous_top.line() != it.line() || cursor.line() < previous_top.line() || cursor.line() > previous_bottom.line() {
+                self.buffer.place_cursor(&it);
+            }
             self.edit.grab_focus();
+            Self::scroll_to_offset(self.edit.upcast_ref(), it.offset());
         }
         if let Some(w) = self.win.upgrade() {
             w.refresh();
+            w.search.clear_feedback();
         }
     }
 
@@ -761,6 +1024,76 @@ impl Doc {
         self.buffer.place_cursor(&self.buffer.start_iter());
         self.update_title();
         self.set_mode(true);
+        if let Some(w) = self.win.upgrade() {
+            w.rebuild_outline(self);
+        }
+    }
+
+    fn rename(self: &Rc<Self>, anchor: &gtk::Button) {
+        let Some(file) = self.file.borrow().clone() else {
+            self.save_as(None);
+            return;
+        };
+        if let Some(child) = anchor.last_child().and_downcast::<gtk::Popover>() {
+            child.popup();
+            return;
+        }
+        let entry = gtk::Entry::builder().text(self.display_name()).placeholder_text("Filename").build();
+        let button = gtk::Button::with_label("Rename");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&entry);
+        row.append(&button);
+        let popover = gtk::Popover::builder().child(&row).build();
+        popover.set_parent(anchor);
+        popover.connect_closed(|popover| popover.unparent());
+        entry.connect_activate(glib::clone!(#[weak] button, move |_| button.emit_clicked()));
+        button.connect_clicked(glib::clone!(#[weak] entry, #[weak] popover, #[weak(rename_to = doc)] self, move |_| {
+            let name = entry.text();
+            if name == doc.display_name() {
+                popover.popdown();
+                return;
+            }
+            if name.trim().is_empty() || name.contains('/') || matches!(name.as_str(), "." | "..") {
+                doc.error("Enter a filename without a folder path.");
+                return;
+            }
+            match file.set_display_name(&name, gio::Cancellable::NONE) {
+                Ok(renamed) => {
+                    *doc.file.borrow_mut() = Some(renamed);
+                    doc.update_title();
+                    popover.popdown();
+                }
+                Err(e) => doc.error(&format!("Could not rename document: {e}")),
+            }
+        }));
+        popover.popup();
+        entry.grab_focus();
+        entry.select_region(0, -1);
+    }
+
+    fn export_text(self: &Rc<Self>) {
+        let Some(w) = self.win.upgrade() else { return };
+        if self.stale.get() {
+            self.render_preview();
+        }
+        let buffer = self.preview.buffer();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        let name = PathBuf::from(self.display_name()).with_extension("txt");
+        let dialog = gtk::FileDialog::builder()
+            .title("Export Plain Text")
+            .initial_name(name.to_string_lossy())
+            .build();
+        let weak = Rc::downgrade(self);
+        dialog.save(Some(&w.win), gio::Cancellable::NONE, move |result| {
+            let (Ok(file), Some(doc)) = (result, weak.upgrade()) else { return };
+            if doc.file.borrow().as_ref().is_some_and(|source| source.equal(&file)) {
+                doc.error("Choose another filename for the plain-text export.");
+                return;
+            }
+            if let Err(error) = file.replace_contents(text.as_bytes(), None, false, gio::FileCreateFlags::NONE, gio::Cancellable::NONE) {
+                doc.error(&format!("Could not export document: {error}"));
+            }
+        });
     }
 
     fn save_as(self: &Rc<Self>, then: Option<Box<dyn FnOnce()>>) {
@@ -773,28 +1106,34 @@ impl Doc {
         let d = self.clone();
         dlg.save(Some(&w.win), gio::Cancellable::NONE, move |r| {
             let Ok(f) = r else { return };
-            *d.file.borrow_mut() = Some(f);
-            d.stale.set(true);
-            d.write(then);
+            d.write_to(f, then);
         });
     }
 
     fn save(self: &Rc<Self>, then: Option<Box<dyn FnOnce()>>) {
-        if self.file.borrow().is_none() {
-            self.save_as(then);
+        let file = self.file.borrow().clone();
+        if let Some(file) = file {
+            self.write_to(file, then);
         } else {
-            self.write(then);
+            self.save_as(then);
         }
     }
 
-    fn write(self: &Rc<Self>, then: Option<Box<dyn FnOnce()>>) {
-        let Some(path) = self.file.borrow().as_ref().and_then(|f| f.path()) else { return };
+    fn write_to(self: &Rc<Self>, file: gio::File, then: Option<Box<dyn FnOnce()>>) {
+        let Some(path) = file.path() else {
+            self.error("Only local files are supported.");
+            return;
+        };
         let text = self.buffer.text(&self.buffer.start_iter(), &self.buffer.end_iter(), false);
         let mut tmp = path.clone().into_os_string();
         tmp.push(".mditor-tmp");
         let res = std::fs::write(&tmp, text.as_str()).and_then(|_| std::fs::rename(&tmp, &path));
         match res {
             Ok(()) => {
+                if !self.file.borrow().as_ref().is_some_and(|old| old.equal(&file)) {
+                    *self.file.borrow_mut() = Some(file);
+                    self.stale.set(true);
+                }
                 self.buffer.set_modified(false);
                 self.update_title();
                 if let Some(t) = then {
@@ -828,10 +1167,6 @@ fn main() -> glib::ExitCode {
     // WM_CLASS (X11) / app_id (Wayland) must equal the .desktop file's name so
     // the taskbar and window switcher show the right icon.
     glib::set_prgname(Some(APP_ID));
-    // On X11 let the window manager draw the title bar and its buttons.
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("GTK_CSD").is_none() {
-        std::env::set_var("GTK_CSD", "0");
-    }
     let app = gtk::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -840,11 +1175,14 @@ fn main() -> glib::ExitCode {
     app.connect_startup(|app| {
         gtk::Window::set_default_icon_name(APP_ID);
         let css = gtk::CssProvider::new();
-        css.load_from_data("scrolledwindow.mditor { background-color: @theme_base_color; }\n.mdtable { border-top: 1px solid alpha(currentColor, 0.22); border-left: 1px solid alpha(currentColor, 0.22); }\n.mdcell { padding: 6px 12px; border-right: 1px solid alpha(currentColor, 0.22); border-bottom: 1px solid alpha(currentColor, 0.22); }\n.mdhead { background-color: alpha(currentColor, 0.06); }\n.mdmedia { border: 1px solid alpha(currentColor, 0.22); border-radius: 8px; padding: 10px; background-color: alpha(currentColor, 0.04); }");
+        css.load_from_data(include_str!("editor.css"));
         if let Some(d) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
         for (a, k) in [
+            ("win.find", "<Ctrl>f"),
+            ("win.replace", "<Ctrl>h"),
+            ("win.outline", "<Ctrl><Shift>o"),
             ("win.toggle", "<Ctrl>e"),
             ("win.save", "<Ctrl>s"),
             ("win.save-as", "<Ctrl><Shift>s"),
@@ -869,6 +1207,29 @@ fn main() -> glib::ExitCode {
             }
         ));
         app.add_action(&new);
+
+        let theme = settings::get("theme").unwrap_or_else(|| "system".into());
+        let gtk_settings = gtk::Settings::default();
+        let default_dark = gtk_settings.as_ref().is_some_and(|s| s.is_gtk_application_prefer_dark_theme());
+        let apply_theme = move |theme: &str| {
+            if let Some(s) = &gtk_settings {
+                s.set_gtk_application_prefer_dark_theme(match theme {
+                    "dark" => true,
+                    "light" => false,
+                    _ => default_dark,
+                });
+            }
+        };
+        apply_theme(&theme);
+        let action = gio::SimpleAction::new_stateful("theme", Some(glib::VariantTy::STRING), &theme.to_variant());
+        action.connect_activate(move |action, parameter| {
+            if let Some(theme) = parameter.and_then(glib::Variant::str) {
+                apply_theme(theme);
+                settings::set("theme", theme);
+                action.set_state(&theme.to_variant());
+            }
+        });
+        app.add_action(&action);
 
         let auto = gio::SimpleAction::new_stateful("auto-update", None, &update::auto_check_enabled().to_variant());
         auto.connect_change_state(|a, v| {
